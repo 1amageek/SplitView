@@ -1,6 +1,12 @@
 # mac-component
 
-mac-component is a small SwiftUI package for reusable macOS interface components.
+mac-component is a small SwiftUI package for the pane layouts of macOS apps: a content area split into resizable panes, a side panel that slides in and out, and a bottom console. The panes are backed by `NSSplitView`, so they resize, drag, and keep their widths the way native macOS split views do.
+
+![A sidebar app whose content area is split by HSplitPane, with a trailing panel on the right](docs/images/hsplit-pane.png)
+
+![A sidebar app whose content area is split by VSplitPane into a timeline and a console, with a trailing panel on the right](docs/images/vsplit-pane.png)
+
+These screenshots are the `macOS Sidebar H Split` and `macOS Sidebar V Split` previews in `Sources/MacComponent/MacSidebarPreview.swift`.
 
 ## Components
 
@@ -61,12 +67,12 @@ HSplitPane {
 .dividerDragStrip(width: 10)
 ```
 
-`HSplitPane` preserves the trailing pane size while the leading pane resizes freely.
+`HSplitPane` preserves the trailing pane width while the leading pane absorbs every container resize. The preserved width changes only when the user drags the divider. Pane widths come only from these modifiers: a pane's content size, such as `.frame(width:)`, never pushes a pane past its limits.
 
 | Modifier | Default | Meaning |
 |---|---:|---|
-| `leadingPaneWidth(_:minimum:maximum:)` | AppKit / `200` / No maximum | Initial, minimum, and maximum width for the leading pane. |
-| `trailingPaneWidth(_:minimum:maximum:)` | AppKit / `80` / No maximum | Initial, minimum, and maximum width for the trailing pane. |
+| `leadingPaneWidth(_:minimum:maximum:)` | None / `200` / No maximum | Initial, minimum, and maximum width for the leading pane. |
+| `trailingPaneWidth(_:minimum:maximum:)` | Content ideal width / `80` / No maximum | Initial, minimum, and maximum width for the trailing pane. |
 | `leadingPaneWidth(minimum:maximum:)` | `200` / No maximum | Minimum and maximum width for the leading pane. |
 | `trailingPaneWidth(minimum:maximum:)` | `80` / No maximum | Minimum and maximum width for the trailing pane. |
 | `dividerDragStrip(width:)` | `8` | Extra horizontal hit area for dragging the divider. |
@@ -124,22 +130,37 @@ The header remains visible when the bottom panel is collapsed.
 
 `CollapsibleView` also accepts the `VSplitPane` modifiers because those values flow through the environment.
 
-## Inspector
+## Side Panels
 
-The trailing pane of `HSplitPane` is just another split-pane child. It is not a SwiftUI inspector.
-
-Use SwiftUI's `inspector(isPresented:content:)` separately when an inspector column is needed:
+Show a side panel, such as an inspector, as the trailing pane of `HSplitPane`. Include or omit the second child to show or hide it:
 
 ```swift
 HSplitPane {
     WorkspaceView()
-    DetailsView()
+    if showsInspector {
+        InspectorView()
+    }
 }
-.inspector(isPresented: $showsInspector) {
-    InspectorView()
-        .inspectorColumnWidth(min: 240, ideal: 280, max: 360)
+.leadingPaneWidth(minimum: 400)
+.trailingPaneWidth(280, minimum: 240, maximum: 360)
+.toolbar {
+    Button {
+        withAnimation {
+            showsInspector.toggle()
+        }
+    } label: {
+        Image(systemName: "sidebar.trailing")
+    }
 }
 ```
+
+| Behavior | Detail |
+|---|---|
+| Animation | Inside `withAnimation`, the panel slides open from zero width and slides closed to zero width along that animation's curve. Without an animation, it appears and disappears at once. |
+| Width | The panel reopens at the width it had when it was hidden, including a width the user dragged. |
+| Content | The leading pane keeps its state while the panel is shown and hidden, and the closing panel keeps drawing its content until it is removed. |
+
+The full contract is in [SPEC.md](SPEC.md).
 
 ## Previews
 
