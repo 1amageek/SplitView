@@ -12,5 +12,6 @@ let package = Package(
     ],
     targets: [
         .target(name: "MacComponent"),
+        .testTarget(name: "MacComponentTests", dependencies: ["MacComponent"]),
     ]
 )

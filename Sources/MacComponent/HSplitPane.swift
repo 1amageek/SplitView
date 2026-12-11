@@ -18,7 +18,8 @@ public struct HSplitPane<Content: View>: View {
 
     public var body: some View {
         Group(subviews: content) { subviews in
-            HSplitPaneRepresentable(
+            HSplitPaneTransition(
+                trailingPanePresentation: subviews.count > 1 ? 1 : 0,
                 configuration: HSplitPaneConfiguration(
                     initialLeadingPaneWidth: initialLeadingPaneWidth,
                     initialTrailingPaneWidth: initialTrailingPaneWidth,
@@ -28,9 +29,33 @@ public struct HSplitPane<Content: View>: View {
                     maximumTrailingPaneWidth: maximumTrailingPaneWidth,
                     dividerDragStripWidth: dividerDragStripWidth
                 ),
-                subviews: subviews.map { AnyView($0) }
+                paneIDs: subviews.map { AnyHashable($0.id) },
+                panes: subviews.map { AnyView($0) }
             )
         }
+    }
+}
+
+/// Interpolates the trailing pane presentation so that showing or hiding the trailing
+/// pane follows the current transaction's animation frame by frame.
+private struct HSplitPaneTransition: View, Animatable {
+    var trailingPanePresentation: Double
+    let configuration: HSplitPaneConfiguration
+    let paneIDs: [AnyHashable]
+    let panes: [AnyView]
+
+    nonisolated var animatableData: Double {
+        get { trailingPanePresentation }
+        set { trailingPanePresentation = newValue }
+    }
+
+    var body: some View {
+        HSplitPaneRepresentable(
+            configuration: configuration,
+            paneIDs: paneIDs,
+            panes: panes,
+            trailingPanePresentation: min(max(trailingPanePresentation, 0), 1)
+        )
     }
 }
 
@@ -201,7 +226,9 @@ private extension EnvironmentValues {
 
 private struct HSplitPaneRepresentable: NSViewRepresentable {
     let configuration: HSplitPaneConfiguration
-    let subviews: [AnyView]
+    let paneIDs: [AnyHashable]
+    let panes: [AnyView]
+    let trailingPanePresentation: Double
 
     func makeNSView(context: Context) -> NSSplitView {
         let splitView = HSplitPaneSplitView()
@@ -212,25 +239,23 @@ private struct HSplitPaneRepresentable: NSViewRepresentable {
             coordinator?.applyPaneWidthConstraints(to: splitView)
         }
         context.coordinator.configuration = configuration
-        rebuildSubviews(splitView)
+        context.coordinator.reconcilePanes(
+            in: splitView,
+            paneIDs: paneIDs,
+            panes: panes,
+            trailingPanePresentation: trailingPanePresentation
+        )
         return splitView
     }
 
     func updateNSView(_ splitView: NSSplitView, context: Context) {
         context.coordinator.update(configuration: configuration)
-
-        let existing = splitView.arrangedSubviews
-        if existing.count == subviews.count {
-            for (index, view) in subviews.enumerated() {
-                if let host = existing[index] as? NSHostingView<AnyView> {
-                    host.rootView = view
-                }
-            }
-        } else {
-            context.coordinator.resetInitialPaneWidth()
-            rebuildSubviews(splitView)
-        }
-
+        context.coordinator.reconcilePanes(
+            in: splitView,
+            paneIDs: paneIDs,
+            panes: panes,
+            trailingPanePresentation: trailingPanePresentation
+        )
         context.coordinator.applyPaneWidthConstraints(to: splitView)
     }
 
@@ -238,41 +263,18 @@ private struct HSplitPaneRepresentable: NSViewRepresentable {
         Coordinator(configuration: configuration)
     }
 
-    private func rebuildSubviews(_ splitView: NSSplitView) {
-        let oldWidths = splitView.arrangedSubviews.map(\.frame.width)
-        let totalOldWidth = oldWidths.reduce(0, +)
-
-        for view in splitView.arrangedSubviews.reversed() {
-            view.removeFromSuperview()
-        }
-
-        for (index, view) in subviews.enumerated() {
-            let host = NSHostingView(rootView: view)
-            host.translatesAutoresizingMaskIntoConstraints = false
-            splitView.addArrangedSubview(host)
-
-            if index == 0 {
-                splitView.setHoldingPriority(.defaultLow, forSubviewAt: index)
-            } else {
-                splitView.setHoldingPriority(.defaultHigh, forSubviewAt: index)
-            }
-        }
-
-        if totalOldWidth > 0, oldWidths.count == subviews.count {
-            for (index, width) in oldWidths.enumerated() where index < splitView.arrangedSubviews.count {
-                let view = splitView.arrangedSubviews[index]
-                var frame = view.frame
-                frame.size.width = width
-                view.frame = frame
-            }
-            splitView.adjustSubviews()
-        }
-    }
-
     final class Coordinator: NSObject, NSSplitViewDelegate {
         var configuration: HSplitPaneConfiguration
         private var isApplyingPaneWidthConstraints = false
-        private var hasAppliedInitialPaneWidth = false
+        // Identities of the mounted panes, in arranged order. While the trailing pane
+        // collapses, its identity stays here although its child is gone.
+        private var mountedPaneIDs: [AnyHashable] = []
+        private var isTrailingPaneCollapsing = false
+        // 0 while the trailing pane is hidden, 1 while it is shown.
+        private var trailingPanePresentation: Double = 1
+        // The trailing pane width that survives split view resizes and hide/show cycles.
+        // Only the initial layout and user divider drags change it.
+        private var preservedTrailingPaneWidth: CGFloat?
 
         init(configuration: HSplitPaneConfiguration) {
             self.configuration = configuration
@@ -281,14 +283,126 @@ private struct HSplitPaneRepresentable: NSViewRepresentable {
         func update(configuration: HSplitPaneConfiguration) {
             if self.configuration.initialLeadingPaneWidth != configuration.initialLeadingPaneWidth ||
                 self.configuration.initialTrailingPaneWidth != configuration.initialTrailingPaneWidth {
-                hasAppliedInitialPaneWidth = false
+                preservedTrailingPaneWidth = nil
             }
 
             self.configuration = configuration
         }
 
-        func resetInitialPaneWidth() {
-            hasAppliedInitialPaneWidth = false
+        @MainActor
+        func reconcilePanes(
+            in splitView: NSSplitView,
+            paneIDs: [AnyHashable],
+            panes: [AnyView],
+            trailingPanePresentation: Double
+        ) {
+            self.trailingPanePresentation = trailingPanePresentation
+            let visiblePaneIDs = isTrailingPaneCollapsing
+                ? Array(mountedPaneIDs.dropLast())
+                : mountedPaneIDs
+
+            if paneIDs == visiblePaneIDs {
+                updateRootViews(of: splitView, with: panes)
+            } else if isTrailingPaneCollapsing,
+                      paneIDs.count == 2,
+                      Array(paneIDs.dropLast()) == visiblePaneIDs {
+                // The trailing pane comes back while it is still collapsing: reuse its host.
+                isTrailingPaneCollapsing = false
+                mountedPaneIDs = paneIDs
+                updateRootViews(of: splitView, with: panes)
+            } else if !isTrailingPaneCollapsing,
+                      paneIDs.count == 1,
+                      mountedPaneIDs.count == 2,
+                      Array(mountedPaneIDs.dropLast()) == paneIDs {
+                // The trailing pane was removed: keep its host drawing its last content until it collapses.
+                isTrailingPaneCollapsing = true
+                updateRootViews(of: splitView, with: panes)
+            } else if !isTrailingPaneCollapsing,
+                      mountedPaneIDs.count == 1,
+                      paneIDs.count == 2,
+                      Array(paneIDs.dropLast()) == mountedPaneIDs,
+                      let trailingPane = panes.last {
+                // The trailing pane was added: it expands from zero width.
+                updateRootViews(of: splitView, with: panes.dropLast())
+                let host = addPaneHost(trailingPane, to: splitView)
+                // Give the added pane a zero-width frame at the trailing edge. Positioning the
+                // divider next to a pane that never had a frame collapses both panes to zero.
+                let bounds = splitView.bounds
+                let previousPane = splitView.arrangedSubviews[splitView.arrangedSubviews.count - 2]
+                previousPane.frame.size.width = max(bounds.width - splitView.dividerThickness, 0)
+                host.frame = NSRect(x: bounds.width, y: 0, width: 0, height: bounds.height)
+                splitView.adjustSubviews()
+                if preservedTrailingPaneWidth == nil {
+                    preservedTrailingPaneWidth = clampedTrailingPaneWidth(
+                        configuredTrailingPaneWidth(splitView: splitView) ?? idealWidth(of: host)
+                    )
+                }
+                mountedPaneIDs = paneIDs
+            } else {
+                rebuildPanes(in: splitView, paneIDs: paneIDs, panes: panes)
+            }
+
+            if isTrailingPaneCollapsing, trailingPanePresentation <= 0 {
+                splitView.arrangedSubviews.last?.removeFromSuperview()
+                mountedPaneIDs.removeLast()
+                isTrailingPaneCollapsing = false
+            }
+        }
+
+        @MainActor
+        private func updateRootViews(of splitView: NSSplitView, with panes: some Collection<AnyView>) {
+            for (host, pane) in zip(splitView.arrangedSubviews, panes) {
+                if let host = host as? NSHostingView<AnyView> {
+                    host.rootView = pane
+                }
+            }
+        }
+
+        @MainActor
+        @discardableResult
+        private func addPaneHost(_ pane: AnyView, to splitView: NSSplitView) -> NSHostingView<AnyView> {
+            let index = splitView.arrangedSubviews.count
+            let host = NSHostingView(rootView: pane)
+            // Pane widths are owned by the split view and its minimum and maximum widths;
+            // the content's ideal size must not push a pane past them.
+            host.sizingOptions = []
+            host.translatesAutoresizingMaskIntoConstraints = false
+            splitView.addArrangedSubview(host)
+
+            if index == 0 {
+                splitView.setHoldingPriority(.defaultLow, forSubviewAt: index)
+            } else {
+                splitView.setHoldingPriority(.defaultHigh, forSubviewAt: index)
+            }
+            return host
+        }
+
+        @MainActor
+        private func rebuildPanes(in splitView: NSSplitView, paneIDs: [AnyHashable], panes: [AnyView]) {
+            let oldWidths = splitView.arrangedSubviews.map(\.frame.width)
+            let totalOldWidth = oldWidths.reduce(0, +)
+
+            for view in splitView.arrangedSubviews.reversed() {
+                view.removeFromSuperview()
+            }
+
+            for pane in panes {
+                addPaneHost(pane, to: splitView)
+            }
+
+            if totalOldWidth > 0, oldWidths.count == panes.count {
+                for (index, width) in oldWidths.enumerated() where index < splitView.arrangedSubviews.count {
+                    let view = splitView.arrangedSubviews[index]
+                    var frame = view.frame
+                    frame.size.width = width
+                    view.frame = frame
+                }
+                splitView.adjustSubviews()
+            }
+
+            mountedPaneIDs = paneIDs
+            isTrailingPaneCollapsing = false
+            preservedTrailingPaneWidth = nil
         }
 
         @MainActor
@@ -299,74 +413,124 @@ private struct HSplitPaneRepresentable: NSViewRepresentable {
                 return
             }
 
+            let totalWidth = splitView.bounds.width
+            let dividerThickness = splitView.dividerThickness
+            let paneWidth = totalWidth - dividerThickness
             let currentPosition = splitView.arrangedSubviews[0].frame.width
-            let initialPosition = initialDividerPosition(totalWidth: splitView.bounds.width)
-            let fallbackPosition = currentPosition.isFinite
-                ? currentPosition
-                : configuration.minimumLeadingPaneWidth
-            let proposedPosition = initialPosition ?? fallbackPosition
-            let constrainedPosition = constrainedDividerPosition(
-                proposedPosition,
-                totalWidth: splitView.bounds.width
-            )
 
-            if initialPosition != nil {
-                hasAppliedInitialPaneWidth = true
+            let keptTrailingPaneWidth = preservedTrailingPaneWidth ?? clampedTrailingPaneWidth(
+                configuredTrailingPaneWidth(splitView: splitView)
+                    ?? idealWidth(of: splitView.arrangedSubviews[1])
+            )
+            preservedTrailingPaneWidth = keptTrailingPaneWidth
+
+            let shownPosition = constrainedDividerPosition(
+                paneWidth - keptTrailingPaneWidth,
+                totalWidth: totalWidth,
+                dividerThickness: dividerThickness
+            )
+            let unalignedPosition: CGFloat
+            if trailingPanePresentation < 1 {
+                let shownTrailingPaneWidth = paneWidth - shownPosition
+                unalignedPosition = min(
+                    max(paneWidth - shownTrailingPaneWidth * trailingPanePresentation, 0),
+                    paneWidth
+                )
+            } else {
+                unalignedPosition = shownPosition
             }
 
-            guard constrainedPosition.isFinite,
-                  abs(currentPosition - constrainedPosition) > 0.5 else {
+            // NSSplitView places dividers on device pixels. Aligning the target the same way
+            // lets an exact comparison stop the layout loop without leaving a half-pixel error.
+            let backingScale = splitView.window?.backingScaleFactor ?? 1
+            let targetPosition = (unalignedPosition * backingScale).rounded() / backingScale
+
+            guard targetPosition.isFinite,
+                  abs(currentPosition - targetPosition) > 0.001 else {
                 return
             }
 
             isApplyingPaneWidthConstraints = true
-            splitView.setPosition(constrainedPosition, ofDividerAt: 0)
+            splitView.setPosition(targetPosition, ofDividerAt: 0)
             isApplyingPaneWidthConstraints = false
         }
 
-        private func initialDividerPosition(totalWidth: CGFloat) -> CGFloat? {
-            guard !hasAppliedInitialPaneWidth else {
-                return nil
-            }
-
+        @MainActor
+        private func configuredTrailingPaneWidth(splitView: NSSplitView) -> CGFloat? {
             if let trailingPaneWidth = configuration.initialTrailingPaneWidth,
                trailingPaneWidth.isFinite {
-                return totalWidth - trailingPaneWidth
+                return trailingPaneWidth
             }
 
             if let leadingPaneWidth = configuration.initialLeadingPaneWidth,
                leadingPaneWidth.isFinite {
-                return leadingPaneWidth
+                return splitView.bounds.width - splitView.dividerThickness - leadingPaneWidth
             }
 
             return nil
         }
 
+        @MainActor
+        private func idealWidth(of pane: NSView) -> CGFloat {
+            guard let host = pane as? NSHostingView<AnyView> else {
+                return pane.frame.width
+            }
+            // Panes run with empty sizing options; enable the intrinsic size only to read
+            // the content's ideal width.
+            host.sizingOptions = .intrinsicContentSize
+            let width = host.intrinsicContentSize.width
+            host.sizingOptions = []
+            return width
+        }
+
+        private func clampedTrailingPaneWidth(_ width: CGFloat) -> CGFloat {
+            let finiteWidth = width.isFinite ? width : configuration.minimumTrailingPaneWidth
+            return min(
+                max(finiteWidth, configuration.minimumTrailingPaneWidth),
+                configuration.maximumTrailingPaneWidth
+            )
+        }
+
         private func constrainedDividerPosition(
             _ proposedPosition: CGFloat,
-            totalWidth: CGFloat
+            totalWidth: CGFloat,
+            dividerThickness: CGFloat
         ) -> CGFloat {
+            let paneWidth = totalWidth - dividerThickness
             let minimumPosition = max(
                 0,
                 configuration.minimumLeadingPaneWidth,
-                totalWidth - configuration.maximumTrailingPaneWidth
+                paneWidth - configuration.maximumTrailingPaneWidth
             )
             let maximumPosition = min(
-                totalWidth,
+                paneWidth,
                 configuration.maximumLeadingPaneWidth,
-                totalWidth - configuration.minimumTrailingPaneWidth
+                paneWidth - configuration.minimumTrailingPaneWidth
             )
 
             guard minimumPosition <= maximumPosition else {
-                let proposedTrailingPaneWidth = totalWidth - proposedPosition
-                let trailingPaneWidth = min(
-                    max(proposedTrailingPaneWidth, configuration.minimumTrailingPaneWidth),
-                    configuration.maximumTrailingPaneWidth
-                )
-                return min(max(totalWidth - trailingPaneWidth, 0), totalWidth)
+                let trailingPaneWidth = clampedTrailingPaneWidth(paneWidth - proposedPosition)
+                return min(max(paneWidth - trailingPaneWidth, 0), paneWidth)
             }
 
             return min(max(proposedPosition, minimumPosition), maximumPosition)
+        }
+
+        private var isTrailingPaneShown: Bool {
+            trailingPanePresentation >= 1 && !isTrailingPaneCollapsing
+        }
+
+        func splitViewDidResizeSubviews(_ notification: Notification) {
+            // AppKit sets NSSplitViewUserResizeKey to 1 only when the user drags a divider.
+            guard isTrailingPaneShown,
+                  let splitView = notification.object as? NSSplitView,
+                  splitView.arrangedSubviews.count > 1,
+                  let userResize = notification.userInfo?["NSSplitViewUserResizeKey"] as? NSNumber,
+                  userResize.boolValue else {
+                return
+            }
+
+            preservedTrailingPaneWidth = clampedTrailingPaneWidth(splitView.arrangedSubviews[1].frame.width)
         }
 
         func splitView(
@@ -374,10 +538,15 @@ private struct HSplitPaneRepresentable: NSViewRepresentable {
             constrainMinCoordinate proposedMinimumPosition: CGFloat,
             ofSubviewAt dividerIndex: Int
         ) -> CGFloat {
-            max(
+            // Pane limits apply to the shown trailing pane only; expansion and collapse run from zero.
+            guard isTrailingPaneShown else {
+                return proposedMinimumPosition
+            }
+
+            return max(
                 proposedMinimumPosition,
                 configuration.minimumLeadingPaneWidth,
-                splitView.bounds.width - configuration.maximumTrailingPaneWidth
+                splitView.bounds.width - splitView.dividerThickness - configuration.maximumTrailingPaneWidth
             )
         }
 
@@ -386,11 +555,20 @@ private struct HSplitPaneRepresentable: NSViewRepresentable {
             constrainMaxCoordinate proposedMaximumPosition: CGFloat,
             ofSubviewAt dividerIndex: Int
         ) -> CGFloat {
-            min(
+            guard isTrailingPaneShown else {
+                return proposedMaximumPosition
+            }
+
+            return min(
                 proposedMaximumPosition,
                 configuration.maximumLeadingPaneWidth,
-                splitView.bounds.width - configuration.minimumTrailingPaneWidth
+                splitView.bounds.width - splitView.dividerThickness - configuration.minimumTrailingPaneWidth
             )
+        }
+
+        func splitView(_ splitView: NSSplitView, shouldAdjustSizeOfSubview view: NSView) -> Bool {
+            // Container resizes go to the leading pane so the trailing pane keeps its width.
+            splitView.arrangedSubviews.count < 2 || view !== splitView.arrangedSubviews.last
         }
 
         func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
