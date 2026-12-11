@@ -1,9 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// Hosts a view in an on-screen window and reads the HSplitPane split view back out of it.
+/// Hosts a view in an on-screen window and reads the outermost split view back out of it.
 @MainActor
-final class HSplitPaneHarness {
+final class SplitPaneHarness {
     let window: NSWindow
     private let hostingView: NSHostingView<AnyView>
 
@@ -38,6 +38,11 @@ final class HSplitPaneHarness {
         settle()
     }
 
+    func resize(height: CGFloat) {
+        window.setContentSize(NSSize(width: window.contentLayoutRect.width, height: height))
+        settle()
+    }
+
     var splitView: NSSplitView? {
         func find(_ view: NSView) -> NSSplitView? {
             if let splitView = view as? NSSplitView {
@@ -53,27 +58,33 @@ final class HSplitPaneHarness {
         return find(hostingView)
     }
 
-    var paneWidths: [CGFloat] {
-        splitView?.arrangedSubviews.map(\.frame.width) ?? []
+    /// Pane lengths along the split axis: widths for a vertical divider, heights otherwise.
+    var paneLengths: [CGFloat] {
+        guard let splitView else {
+            return []
+        }
+        return splitView.arrangedSubviews.map { splitView.isVertical ? $0.frame.width : $0.frame.height }
     }
 
-    /// Drags the first divider horizontally by `offset` points with synthesized mouse events.
+    /// Drags the first divider by `offset` points along the split axis in window coordinates
+    /// (rightward for a vertical divider, upward otherwise) with synthesized mouse events.
     func dragDivider(by offset: CGFloat) {
-        guard let splitView, let leadingPane = splitView.arrangedSubviews.first else {
+        guard let splitView, let firstPane = splitView.arrangedSubviews.first else {
             return
         }
 
-        let dividerPoint = NSPoint(
-            x: leadingPane.frame.maxX + splitView.dividerThickness / 2,
-            y: splitView.bounds.midY
-        )
+        let dividerPoint = splitView.isVertical
+            ? NSPoint(x: firstPane.frame.maxX + splitView.dividerThickness / 2, y: splitView.bounds.midY)
+            : NSPoint(x: splitView.bounds.midX, y: firstPane.frame.maxY + splitView.dividerThickness / 2)
         let start = splitView.convert(dividerPoint, to: nil)
+        let direction = splitView.isVertical ? NSPoint(x: 1, y: 0) : NSPoint(x: 0, y: 1)
         let steps = 6
-        for step in 1...steps {
-            let point = NSPoint(x: start.x + offset * CGFloat(step) / CGFloat(steps), y: start.y)
-            NSApp.postEvent(mouseEvent(.leftMouseDragged, at: point), atStart: false)
+        for step in 0...steps {
+            let distance = offset * CGFloat(step) / CGFloat(steps)
+            let point = NSPoint(x: start.x + direction.x * distance, y: start.y + direction.y * distance)
+            let type: NSEvent.EventType = step == steps ? .leftMouseUp : .leftMouseDragged
+            NSApp.postEvent(mouseEvent(type, at: point), atStart: false)
         }
-        NSApp.postEvent(mouseEvent(.leftMouseUp, at: NSPoint(x: start.x + offset, y: start.y)), atStart: false)
         // Deliver the mouse-down to the split view itself: in a test process the window is not
         // key, and the window would spend the first click on activation instead of the drag.
         splitView.mouseDown(with: mouseEvent(.leftMouseDown, at: start))

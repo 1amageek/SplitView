@@ -92,12 +92,14 @@ VSplitPane {
 .dividerDragStrip(height: 10)
 ```
 
-`VSplitPane` preserves the bottom pane size while the top pane resizes freely.
+`VSplitPane` preserves the bottom pane height while the top pane absorbs every container resize. The preserved height changes only when the user drags the divider. Pane heights come only from these modifiers: a pane's content size, such as `.frame(height:)`, never pushes a pane past its limits.
+
+Include or omit the second child to show or hide the bottom pane, for example `if showsConsole { ConsoleView() }`. It slides open and closed inside `withAnimation`, the same way as the side panels below.
 
 | Modifier | Default | Meaning |
 |---|---:|---|
-| `topPaneHeight(_:minimum:maximum:)` | AppKit / `200` / No maximum | Initial, minimum, and maximum height for the top pane. |
-| `bottomPaneHeight(_:minimum:maximum:)` | AppKit / `80` / No maximum | Initial, minimum, and maximum height for the bottom pane. |
+| `topPaneHeight(_:minimum:maximum:)` | None / `200` / No maximum | Initial, minimum, and maximum height for the top pane. |
+| `bottomPaneHeight(_:minimum:maximum:)` | Content ideal height / `80` / No maximum | Initial, minimum, and maximum height for the bottom pane. |
 | `topPaneHeight(minimum:maximum:)` | `200` / No maximum | Minimum and maximum height for the top pane. |
 | `bottomPaneHeight(minimum:maximum:)` | `80` / No maximum | Minimum and maximum height for the bottom pane. |
 | `dividerDragStrip(height:)` | `8` | Extra vertical hit area for dragging the divider. |

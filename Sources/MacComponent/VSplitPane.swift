@@ -18,7 +18,8 @@ public struct VSplitPane<Content: View>: View {
 
     public var body: some View {
         Group(subviews: content) { subviews in
-            VSplitPaneRepresentable(
+            VSplitPaneTransition(
+                bottomPanePresentation: subviews.count > 1 ? 1 : 0,
                 configuration: VSplitPaneConfiguration(
                     initialTopPaneHeight: initialTopPaneHeight,
                     initialBottomPaneHeight: initialBottomPaneHeight,
@@ -28,9 +29,33 @@ public struct VSplitPane<Content: View>: View {
                     maximumBottomPaneHeight: maximumBottomPaneHeight,
                     dividerDragStripHeight: dividerDragStripHeight
                 ),
-                subviews: subviews.map { AnyView($0) }
+                paneIDs: subviews.map { AnyHashable($0.id) },
+                panes: subviews.map { AnyView($0) }
             )
         }
+    }
+}
+
+/// Interpolates the bottom pane presentation so that showing or hiding the bottom
+/// pane follows the current transaction's animation frame by frame.
+private struct VSplitPaneTransition: View, Animatable {
+    var bottomPanePresentation: Double
+    let configuration: VSplitPaneConfiguration
+    let paneIDs: [AnyHashable]
+    let panes: [AnyView]
+
+    nonisolated var animatableData: Double {
+        get { bottomPanePresentation }
+        set { bottomPanePresentation = newValue }
+    }
+
+    var body: some View {
+        VSplitPaneRepresentable(
+            configuration: configuration,
+            paneIDs: paneIDs,
+            panes: panes,
+            bottomPanePresentation: min(max(bottomPanePresentation, 0), 1)
+        )
     }
 }
 
@@ -201,7 +226,9 @@ private extension EnvironmentValues {
 
 private struct VSplitPaneRepresentable: NSViewRepresentable {
     let configuration: VSplitPaneConfiguration
-    let subviews: [AnyView]
+    let paneIDs: [AnyHashable]
+    let panes: [AnyView]
+    let bottomPanePresentation: Double
 
     func makeNSView(context: Context) -> NSSplitView {
         let splitView = VSplitPaneSplitView()
@@ -212,25 +239,23 @@ private struct VSplitPaneRepresentable: NSViewRepresentable {
             coordinator?.applyPaneHeightConstraints(to: splitView)
         }
         context.coordinator.configuration = configuration
-        rebuildSubviews(splitView)
+        context.coordinator.reconcilePanes(
+            in: splitView,
+            paneIDs: paneIDs,
+            panes: panes,
+            bottomPanePresentation: bottomPanePresentation
+        )
         return splitView
     }
 
     func updateNSView(_ splitView: NSSplitView, context: Context) {
         context.coordinator.update(configuration: configuration)
-
-        let existing = splitView.arrangedSubviews
-        if existing.count == subviews.count {
-            for (index, view) in subviews.enumerated() {
-                if let host = existing[index] as? NSHostingView<AnyView> {
-                    host.rootView = view
-                }
-            }
-        } else {
-            context.coordinator.resetInitialPaneHeight()
-            rebuildSubviews(splitView)
-        }
-
+        context.coordinator.reconcilePanes(
+            in: splitView,
+            paneIDs: paneIDs,
+            panes: panes,
+            bottomPanePresentation: bottomPanePresentation
+        )
         context.coordinator.applyPaneHeightConstraints(to: splitView)
     }
 
@@ -238,41 +263,18 @@ private struct VSplitPaneRepresentable: NSViewRepresentable {
         Coordinator(configuration: configuration)
     }
 
-    private func rebuildSubviews(_ splitView: NSSplitView) {
-        let oldHeights = splitView.arrangedSubviews.map(\.frame.height)
-        let totalOldHeight = oldHeights.reduce(0, +)
-
-        for view in splitView.arrangedSubviews.reversed() {
-            view.removeFromSuperview()
-        }
-
-        for (index, view) in subviews.enumerated() {
-            let host = NSHostingView(rootView: view)
-            host.translatesAutoresizingMaskIntoConstraints = false
-            splitView.addArrangedSubview(host)
-
-            if index == 0 {
-                splitView.setHoldingPriority(.defaultLow, forSubviewAt: index)
-            } else {
-                splitView.setHoldingPriority(.defaultHigh, forSubviewAt: index)
-            }
-        }
-
-        if totalOldHeight > 0, oldHeights.count == subviews.count {
-            for (index, height) in oldHeights.enumerated() where index < splitView.arrangedSubviews.count {
-                let view = splitView.arrangedSubviews[index]
-                var frame = view.frame
-                frame.size.height = height
-                view.frame = frame
-            }
-            splitView.adjustSubviews()
-        }
-    }
-
     final class Coordinator: NSObject, NSSplitViewDelegate {
         var configuration: VSplitPaneConfiguration
         private var isApplyingPaneHeightConstraints = false
-        private var hasAppliedInitialPaneHeight = false
+        // Identities of the mounted panes, in arranged order. While the bottom pane
+        // collapses, its identity stays here although its child is gone.
+        private var mountedPaneIDs: [AnyHashable] = []
+        private var isBottomPaneCollapsing = false
+        // 0 while the bottom pane is hidden, 1 while it is shown.
+        private var bottomPanePresentation: Double = 1
+        // The bottom pane height that survives split view resizes and hide/show cycles.
+        // Only the initial layout and user divider drags change it.
+        private var preservedBottomPaneHeight: CGFloat?
 
         init(configuration: VSplitPaneConfiguration) {
             self.configuration = configuration
@@ -281,14 +283,126 @@ private struct VSplitPaneRepresentable: NSViewRepresentable {
         func update(configuration: VSplitPaneConfiguration) {
             if self.configuration.initialTopPaneHeight != configuration.initialTopPaneHeight ||
                 self.configuration.initialBottomPaneHeight != configuration.initialBottomPaneHeight {
-                hasAppliedInitialPaneHeight = false
+                preservedBottomPaneHeight = nil
             }
 
             self.configuration = configuration
         }
 
-        func resetInitialPaneHeight() {
-            hasAppliedInitialPaneHeight = false
+        @MainActor
+        func reconcilePanes(
+            in splitView: NSSplitView,
+            paneIDs: [AnyHashable],
+            panes: [AnyView],
+            bottomPanePresentation: Double
+        ) {
+            self.bottomPanePresentation = bottomPanePresentation
+            let visiblePaneIDs = isBottomPaneCollapsing
+                ? Array(mountedPaneIDs.dropLast())
+                : mountedPaneIDs
+
+            if paneIDs == visiblePaneIDs {
+                updateRootViews(of: splitView, with: panes)
+            } else if isBottomPaneCollapsing,
+                      paneIDs.count == 2,
+                      Array(paneIDs.dropLast()) == visiblePaneIDs {
+                // The bottom pane comes back while it is still collapsing: reuse its host.
+                isBottomPaneCollapsing = false
+                mountedPaneIDs = paneIDs
+                updateRootViews(of: splitView, with: panes)
+            } else if !isBottomPaneCollapsing,
+                      paneIDs.count == 1,
+                      mountedPaneIDs.count == 2,
+                      Array(mountedPaneIDs.dropLast()) == paneIDs {
+                // The bottom pane was removed: keep its host drawing its last content until it collapses.
+                isBottomPaneCollapsing = true
+                updateRootViews(of: splitView, with: panes)
+            } else if !isBottomPaneCollapsing,
+                      mountedPaneIDs.count == 1,
+                      paneIDs.count == 2,
+                      Array(paneIDs.dropLast()) == mountedPaneIDs,
+                      let bottomPane = panes.last {
+                // The bottom pane was added: it expands from zero height.
+                updateRootViews(of: splitView, with: panes.dropLast())
+                let host = addPaneHost(bottomPane, to: splitView)
+                // Give the added pane a zero-height frame at the bottom edge. Positioning the
+                // divider next to a pane that never had a frame collapses both panes to zero.
+                let bounds = splitView.bounds
+                let previousPane = splitView.arrangedSubviews[splitView.arrangedSubviews.count - 2]
+                previousPane.frame.size.height = max(bounds.height - splitView.dividerThickness, 0)
+                host.frame = NSRect(x: 0, y: bounds.height, width: bounds.width, height: 0)
+                splitView.adjustSubviews()
+                if preservedBottomPaneHeight == nil {
+                    preservedBottomPaneHeight = clampedBottomPaneHeight(
+                        configuredBottomPaneHeight(splitView: splitView) ?? idealHeight(of: host)
+                    )
+                }
+                mountedPaneIDs = paneIDs
+            } else {
+                rebuildPanes(in: splitView, paneIDs: paneIDs, panes: panes)
+            }
+
+            if isBottomPaneCollapsing, bottomPanePresentation <= 0 {
+                splitView.arrangedSubviews.last?.removeFromSuperview()
+                mountedPaneIDs.removeLast()
+                isBottomPaneCollapsing = false
+            }
+        }
+
+        @MainActor
+        private func updateRootViews(of splitView: NSSplitView, with panes: some Collection<AnyView>) {
+            for (host, pane) in zip(splitView.arrangedSubviews, panes) {
+                if let host = host as? NSHostingView<AnyView> {
+                    host.rootView = pane
+                }
+            }
+        }
+
+        @MainActor
+        @discardableResult
+        private func addPaneHost(_ pane: AnyView, to splitView: NSSplitView) -> NSHostingView<AnyView> {
+            let index = splitView.arrangedSubviews.count
+            let host = NSHostingView(rootView: pane)
+            // Pane heights are owned by the split view and its minimum and maximum heights;
+            // the content's ideal size must not push a pane past them.
+            host.sizingOptions = []
+            host.translatesAutoresizingMaskIntoConstraints = false
+            splitView.addArrangedSubview(host)
+
+            if index == 0 {
+                splitView.setHoldingPriority(.defaultLow, forSubviewAt: index)
+            } else {
+                splitView.setHoldingPriority(.defaultHigh, forSubviewAt: index)
+            }
+            return host
+        }
+
+        @MainActor
+        private func rebuildPanes(in splitView: NSSplitView, paneIDs: [AnyHashable], panes: [AnyView]) {
+            let oldHeights = splitView.arrangedSubviews.map(\.frame.height)
+            let totalOldHeight = oldHeights.reduce(0, +)
+
+            for view in splitView.arrangedSubviews.reversed() {
+                view.removeFromSuperview()
+            }
+
+            for pane in panes {
+                addPaneHost(pane, to: splitView)
+            }
+
+            if totalOldHeight > 0, oldHeights.count == panes.count {
+                for (index, height) in oldHeights.enumerated() where index < splitView.arrangedSubviews.count {
+                    let view = splitView.arrangedSubviews[index]
+                    var frame = view.frame
+                    frame.size.height = height
+                    view.frame = frame
+                }
+                splitView.adjustSubviews()
+            }
+
+            mountedPaneIDs = paneIDs
+            isBottomPaneCollapsing = false
+            preservedBottomPaneHeight = nil
         }
 
         @MainActor
@@ -299,74 +413,124 @@ private struct VSplitPaneRepresentable: NSViewRepresentable {
                 return
             }
 
+            let totalHeight = splitView.bounds.height
+            let dividerThickness = splitView.dividerThickness
+            let paneHeight = totalHeight - dividerThickness
             let currentPosition = splitView.arrangedSubviews[0].frame.height
-            let initialPosition = initialDividerPosition(totalHeight: splitView.bounds.height)
-            let fallbackPosition = currentPosition.isFinite
-                ? currentPosition
-                : configuration.minimumTopPaneHeight
-            let proposedPosition = initialPosition ?? fallbackPosition
-            let constrainedPosition = constrainedDividerPosition(
-                proposedPosition,
-                totalHeight: splitView.bounds.height
-            )
 
-            if initialPosition != nil {
-                hasAppliedInitialPaneHeight = true
+            let keptBottomPaneHeight = preservedBottomPaneHeight ?? clampedBottomPaneHeight(
+                configuredBottomPaneHeight(splitView: splitView)
+                    ?? idealHeight(of: splitView.arrangedSubviews[1])
+            )
+            preservedBottomPaneHeight = keptBottomPaneHeight
+
+            let shownPosition = constrainedDividerPosition(
+                paneHeight - keptBottomPaneHeight,
+                totalHeight: totalHeight,
+                dividerThickness: dividerThickness
+            )
+            let unalignedPosition: CGFloat
+            if bottomPanePresentation < 1 {
+                let shownBottomPaneHeight = paneHeight - shownPosition
+                unalignedPosition = min(
+                    max(paneHeight - shownBottomPaneHeight * bottomPanePresentation, 0),
+                    paneHeight
+                )
+            } else {
+                unalignedPosition = shownPosition
             }
 
-            guard constrainedPosition.isFinite,
-                  abs(currentPosition - constrainedPosition) > 0.5 else {
+            // NSSplitView places dividers on device pixels. Aligning the target the same way
+            // lets an exact comparison stop the layout loop without leaving a half-pixel error.
+            let backingScale = splitView.window?.backingScaleFactor ?? 1
+            let targetPosition = (unalignedPosition * backingScale).rounded() / backingScale
+
+            guard targetPosition.isFinite,
+                  abs(currentPosition - targetPosition) > 0.001 else {
                 return
             }
 
             isApplyingPaneHeightConstraints = true
-            splitView.setPosition(constrainedPosition, ofDividerAt: 0)
+            splitView.setPosition(targetPosition, ofDividerAt: 0)
             isApplyingPaneHeightConstraints = false
         }
 
-        private func initialDividerPosition(totalHeight: CGFloat) -> CGFloat? {
-            guard !hasAppliedInitialPaneHeight else {
-                return nil
-            }
-
+        @MainActor
+        private func configuredBottomPaneHeight(splitView: NSSplitView) -> CGFloat? {
             if let bottomPaneHeight = configuration.initialBottomPaneHeight,
                bottomPaneHeight.isFinite {
-                return totalHeight - bottomPaneHeight
+                return bottomPaneHeight
             }
 
             if let topPaneHeight = configuration.initialTopPaneHeight,
                topPaneHeight.isFinite {
-                return topPaneHeight
+                return splitView.bounds.height - splitView.dividerThickness - topPaneHeight
             }
 
             return nil
         }
 
+        @MainActor
+        private func idealHeight(of pane: NSView) -> CGFloat {
+            guard let host = pane as? NSHostingView<AnyView> else {
+                return pane.frame.height
+            }
+            // Panes run with empty sizing options; enable the intrinsic size only to read
+            // the content's ideal height.
+            host.sizingOptions = .intrinsicContentSize
+            let height = host.intrinsicContentSize.height
+            host.sizingOptions = []
+            return height
+        }
+
+        private func clampedBottomPaneHeight(_ height: CGFloat) -> CGFloat {
+            let finiteHeight = height.isFinite ? height : configuration.minimumBottomPaneHeight
+            return min(
+                max(finiteHeight, configuration.minimumBottomPaneHeight),
+                configuration.maximumBottomPaneHeight
+            )
+        }
+
         private func constrainedDividerPosition(
             _ proposedPosition: CGFloat,
-            totalHeight: CGFloat
+            totalHeight: CGFloat,
+            dividerThickness: CGFloat
         ) -> CGFloat {
+            let paneHeight = totalHeight - dividerThickness
             let minimumPosition = max(
                 0,
                 configuration.minimumTopPaneHeight,
-                totalHeight - configuration.maximumBottomPaneHeight
+                paneHeight - configuration.maximumBottomPaneHeight
             )
             let maximumPosition = min(
-                totalHeight,
+                paneHeight,
                 configuration.maximumTopPaneHeight,
-                totalHeight - configuration.minimumBottomPaneHeight
+                paneHeight - configuration.minimumBottomPaneHeight
             )
 
             guard minimumPosition <= maximumPosition else {
-                let proposedBottomPaneHeight = totalHeight - proposedPosition
-                let bottomPaneHeight = min(
-                    max(proposedBottomPaneHeight, configuration.minimumBottomPaneHeight),
-                    configuration.maximumBottomPaneHeight
-                )
-                return min(max(totalHeight - bottomPaneHeight, 0), totalHeight)
+                let bottomPaneHeight = clampedBottomPaneHeight(paneHeight - proposedPosition)
+                return min(max(paneHeight - bottomPaneHeight, 0), paneHeight)
             }
 
             return min(max(proposedPosition, minimumPosition), maximumPosition)
+        }
+
+        private var isBottomPaneShown: Bool {
+            bottomPanePresentation >= 1 && !isBottomPaneCollapsing
+        }
+
+        func splitViewDidResizeSubviews(_ notification: Notification) {
+            // AppKit sets NSSplitViewUserResizeKey to 1 only when the user drags a divider.
+            guard isBottomPaneShown,
+                  let splitView = notification.object as? NSSplitView,
+                  splitView.arrangedSubviews.count > 1,
+                  let userResize = notification.userInfo?["NSSplitViewUserResizeKey"] as? NSNumber,
+                  userResize.boolValue else {
+                return
+            }
+
+            preservedBottomPaneHeight = clampedBottomPaneHeight(splitView.arrangedSubviews[1].frame.height)
         }
 
         func splitView(
@@ -374,10 +538,15 @@ private struct VSplitPaneRepresentable: NSViewRepresentable {
             constrainMinCoordinate proposedMinimumPosition: CGFloat,
             ofSubviewAt dividerIndex: Int
         ) -> CGFloat {
-            max(
+            // Pane limits apply to the shown bottom pane only; expansion and collapse run from zero.
+            guard isBottomPaneShown else {
+                return proposedMinimumPosition
+            }
+
+            return max(
                 proposedMinimumPosition,
                 configuration.minimumTopPaneHeight,
-                splitView.bounds.height - configuration.maximumBottomPaneHeight
+                splitView.bounds.height - splitView.dividerThickness - configuration.maximumBottomPaneHeight
             )
         }
 
@@ -386,11 +555,20 @@ private struct VSplitPaneRepresentable: NSViewRepresentable {
             constrainMaxCoordinate proposedMaximumPosition: CGFloat,
             ofSubviewAt dividerIndex: Int
         ) -> CGFloat {
-            min(
+            guard isBottomPaneShown else {
+                return proposedMaximumPosition
+            }
+
+            return min(
                 proposedMaximumPosition,
                 configuration.maximumTopPaneHeight,
-                splitView.bounds.height - configuration.minimumBottomPaneHeight
+                splitView.bounds.height - splitView.dividerThickness - configuration.minimumBottomPaneHeight
             )
+        }
+
+        func splitView(_ splitView: NSSplitView, shouldAdjustSizeOfSubview view: NSView) -> Bool {
+            // Container resizes go to the top pane so the bottom pane keeps its height.
+            splitView.arrangedSubviews.count < 2 || view !== splitView.arrangedSubviews.last
         }
 
         func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {

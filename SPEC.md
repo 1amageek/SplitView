@@ -39,4 +39,8 @@ The trailing pane is shown and hidden by including or omitting the second of two
 | A4 | With `withAnimation`, the trailing width passes through intermediate values every frame for both show and hide, and the hidden pane is removed at the end (P1, P2, P3). |
 | A5 | A user drag of the divider changes the kept width, and a later container resize keeps the dragged width (H2). |
 
+## VSplitPane
+
+`VSplitPane` lays out a top pane and an optional bottom pane, backed by `NSSplitView`. It follows every HSplitPane contract above with the axis turned: leading becomes top, trailing becomes bottom, and width becomes height (H1–H6, P1–P7). The bottom pane is shown and hidden by including or omitting the second of two children. `VSplitPaneTests` checks A1–A5, H5, and H6 for the vertical axis.
+
 No contract here needs formal verification: the state is a single kept width and a presentation value with no concurrency.
