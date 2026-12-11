@@ -33,7 +33,7 @@ private struct MacSidebarHSplitPreview: View {
         } detail: {
             detail
         }
-        .frame(width: 980, height: 680)
+        .frame(width: 1100, height: 680)
     }
 
     private var sidebar: some View {
@@ -47,11 +47,19 @@ private struct MacSidebarHSplitPreview: View {
 
     private var detail: some View {
         HSplitPane {
-            overview
-            details
+            HSplitPane {
+                overview
+                details
+            }
+            .leadingPaneWidth(minimum: 200)
+            .trailingPaneWidth(260, minimum: 220, maximum: 320)
+
+            if isInspectorPresented {
+                inspector
+            }
         }
-        .leadingPaneWidth(minimum: 200)
-        .trailingPaneWidth(260, minimum: 220, maximum: 320)
+        .leadingPaneWidth(minimum: 460)
+        .trailingPaneWidth(280, minimum: 240, maximum: 360)
         .toolbar {
             ToolbarItemGroup {
                 Button {
@@ -67,16 +75,14 @@ private struct MacSidebarHSplitPreview: View {
                 .help("Refresh")
 
                 Button {
-                    isInspectorPresented.toggle()
+                    withAnimation {
+                        isInspectorPresented.toggle()
+                    }
                 } label: {
                     Image(systemName: "sidebar.trailing")
                 }
                 .help(isInspectorPresented ? "Hide Inspector" : "Show Inspector")
             }
-        }
-        .inspector(isPresented: $isInspectorPresented) {
-            inspector
-                .inspectorColumnWidth(min: 240, ideal: 280, max: 360)
         }
     }
 
@@ -218,7 +224,7 @@ private struct MacSidebarVSplitPreview: View {
         } detail: {
             detail
         }
-        .frame(width: 980, height: 680)
+        .frame(width: 1100, height: 680)
     }
 
     private var sidebar: some View {
@@ -231,12 +237,20 @@ private struct MacSidebarVSplitPreview: View {
     }
 
     private var detail: some View {
-        VSplitPane {
-            timeline
-            console
+        HSplitPane {
+            VSplitPane {
+                timeline
+                console
+            }
+            .topPaneHeight(minimum: 300)
+            .bottomPaneHeight(220, minimum: 160)
+
+            if isInspectorPresented {
+                inspector
+            }
         }
-        .topPaneHeight(minimum: 300)
-        .bottomPaneHeight(220, minimum: 160)
+        .leadingPaneWidth(minimum: 400)
+        .trailingPaneWidth(280, minimum: 240, maximum: 360)
         .toolbar {
             ToolbarItemGroup {
                 Button {
@@ -252,16 +266,14 @@ private struct MacSidebarVSplitPreview: View {
                 .help("Refresh")
 
                 Button {
-                    isInspectorPresented.toggle()
+                    withAnimation {
+                        isInspectorPresented.toggle()
+                    }
                 } label: {
                     Image(systemName: "sidebar.trailing")
                 }
                 .help(isInspectorPresented ? "Hide Inspector" : "Show Inspector")
             }
-        }
-        .inspector(isPresented: $isInspectorPresented) {
-            inspector
-                .inspectorColumnWidth(min: 240, ideal: 280, max: 360)
         }
     }
 
